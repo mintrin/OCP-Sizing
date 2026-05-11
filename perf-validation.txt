@@ -1,0 +1,77 @@
+
+Performance Validation Protocol: Apigee Hybrid on OpenShift
+
+1. Foundational Architecture: The Linux Primitives of Performance
+
+In high-concurrency API platforms like Apigee Hybrid, performance is never a product of chance or "guessing"; it is the direct result of predictable operating system mechanics. To validate scalability effectively, architects must move beyond high-level abstractions and understand how the Linux kernel manages resources through control groups (cgroups) and the Completely Fair Scheduler (CFS). When these low-level primitives are misaligned with application requirements, the resulting instability is a physical inevitability, not a random occurrence.
+
+In an OpenShift environment, defining a CPU "Limit" invokes the Linux CFS. For instance, a limit set to 500m (half a core) translates into a specific time-slicing mechanism: the kernel grants the process a 50ms slice of time for every 100ms window. If a Java-based application consumes that 50ms slice in a rapid 10ms burst, the kernel will pause the process for the remaining 90ms of that window. This phenomenon, known as CPU Throttling, is the primary driver of p99 latency spikes. Architects must monitor the specific Prometheus metric container_cpu_cfs_throttled_seconds_total; if this value is trending upward, your limits are too tight, regardless of how low "Average CPU" appears.
+
+Memory management differs fundamentally. While the kernel can throttle CPU, memory is a "hard wall." If a process exceeds its limit, the kernel issues a SIGKILL (OOMKill). OpenShift evaluates the Working Set, which aggregates the application’s actual RAM usage plus the file cache. Failing to account for this cache often leads to pods being terminated unexpectedly. These primitives form the physical constraints that dictate the success or failure of all subsequent testing phases.
+
+2. Phase 1: Establishing the Performance Baseline
+
+The baseline phase serves as the essential control group for the validation protocol. Before introducing the complexities of high-volume traffic or auto-scaling, technical teams must determine the fundamental "cost" of a single transaction. This phase removes ambiguity and ensures that all future scaling metrics are rooted in empirical data.
+
+The methodology requires running a consistent, low-volume test at 100 Transactions Per Second (TPS) to observe the system in a steady state. During this run, the primary objective is to calculate the Transaction Cost Formula:
+
+Transaction Cost = Total CPU / TPS
+
+Based on empirical benchmarks, a single transaction typically costs approximately 12m (millicores). By identifying this specific millicore cost early, architects can transition from speculative sizing to data-driven capacity planning. This baseline prevents "guessing" and provides a clear mathematical foundation for how resource requirements will evolve as load increases.
+
+3. Phase 2: Load Step Analysis and HPA Dynamics
+
+Once the baseline is established, the protocol moves to incremental load testing. The strategic necessity of this phase is to validate the Horizontal Pod Autoscaler (HPA) and ensure the infrastructure reacts before the user experience degrades.
+
+The test should follow a multi-stage progression, pushing load from 500 TPS to 1,000 TPS, and finally to 2,000 TPS. During these transitions, teams must evaluate the HPA at the 60% trigger threshold. The goal is to scale ahead of the demand curve. If latency spikes occur during load steps, it is often due to "Late Triggering"—the HPA is not spinning up pods fast enough to handle the surge. In such cases, the threshold must be tuned downward (e.g., to 50% or 45%) to initiate scaling earlier. This phase marks the shift from linear scaling to identifying the system’s functional ceiling.
+
+4. Phase 3: Stress Testing and Identifying the "Knee of the Curve"
+
+The "Stress Test" is designed to identify the Knee of the Curve—the specific point where resource saturation leads to diminishing returns and exponential latency growth. The objective is to find the absolute breaking point where adding more CPU or RAM no longer improves throughput.
+
+Architects must identify bottlenecks in two distinct layers:
+
+* The Data Plane (Runtime): The point where stateless runtime pods can no longer process requests efficiently despite resource availability.
+* The Stateful Layer (Cassandra): Detecting when the database reaches its functional ceiling. Often, when the stateful layer hits its limit, increasing CPU for the Runtime pods will yield zero gain in total TPS.
+
+Once this peak capacity is understood, the protocol transitions to validating long-term stability under sustained load.
+
+5. Phase 4: Long-Duration Soak Testing for Stability
+
+The "Soak Test" is the ultimate validator of hybrid component health, specifically focused on detecting non-obvious, "slow-burning" failures like memory leaks. In a hybrid environment, stability can only be confirmed through sustained pressure.
+
+A 48-hour duration is prescribed for this phase. Architects must utilize a Leak Detection Checklist, monitoring the metric container_memory_working_set_bytes. A consistent upward creep in this metric over the 48-hour window is a definitive indicator of a memory leak. Passing this phase ensures the data plane can operate indefinitely without crashing due to cumulative resource exhaustion.
+
+6. Component-Specific Sizing & Anti-Affinity Rules
+
+Apigee Hybrid components have unique resource profiles; a "one size fits all" approach leads to instability or waste. A standard production footprint requires approximately 10 vCPUs and 20Gi of RAM across the namespace.
+
+Standard Production Footprint
+
+Component	Suggested vCPU	Suggested RAM	Role
+Cassandra	2 vCPU (per pod)	4Gi (per pod)	Stateful Heart (3-node min)
+Runtime	1 - 2 vCPU	2 - 4Gi	Data Plane / Traffic
+Ingress Gateway	1 vCPU	1 - 2Gi	Traffic Entry Point
+
+The Cassandra Mandate Cassandra is the stateful heart of the system and requires strict Anti-Affinity rules. Cassandra pods must reside on separate physical worker nodes. This necessitates a minimum of a 3-node cluster. If anti-affinity is ignored, the loss of a single node can result in a total data plane failure, regardless of the total pod count.
+
+7. Strategic Resource Optimization: Ratios and Quotas
+
+Right-sizing is both a technical requirement and a business calculation. Architects must avoid "Stranded Resources" where mismatched allocations lead to unusable hardware.
+
+Bucket Logic and Resource Ratios
+
+Think of a node as a bucket. To fill it efficiently, you need the right mix of "CPU rocks" and "RAM water." If your pods request 100% of a node's CPU but only 10% of its RAM, that remaining 90% of RAM is "stranded"—it is unusable by other pods because the node is "full" on CPU. To prevent this, target a 1:4 ratio (1 vCPU to 4GB RAM) to ensure node capacity is consumed symmetrically.
+
+The 20% Headroom Rule
+
+Namespace Quotas must include 20% headroom beyond current requests. This buffer is mandatory for "Rolling Updates." In OpenShift, the orchestrator starts new pods before decommissioning old ones. Without this 20% buffer, deployments will stall as the quota prevents the temporary existence of the overlapping pods.
+
+Business Justification
+
+Technical teams must present resource requests as a business necessity. By using the baseline data, justify vCPU requests using the following formula:
+
+Required vCPUs = (Target TPS × Transaction Cost in millicores) / 1000
+
+This transforms a technical "ask" into a data-backed strategy for supporting business growth and ensuring platform reliability.
+

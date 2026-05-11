@@ -1,0 +1,93 @@
+
+Technical Report: Apigee Hybrid Sizing, Resource Constraints, and Performance Validation
+
+This report establishes a rigorous framework for sizing and validating Apigee Hybrid on Red Hat OpenShift (OCP). To ensure platform stability and fiscal efficiency, engineering teams must move beyond "estimation" and adopt a data-driven approach rooted in Linux kernel primitives and observed transaction costs.
+
+1. Linux Resource Primitives and OpenShift Constraints
+
+Infrastructure architects must recognize that OpenShift resource management is not a suggestion but a strict enforcement of Linux kernel mechanisms.
+
+CPU Management: The JVM Throttling Trap
+
+In OpenShift, CPU limits are enforced via cgroups and the Completely Fair Scheduler (CFS). When a limit is set (e.g., 500m or 0.5 cores), the kernel allocates a specific time slice (50ms) within a 100ms window.
+
+* The Java Factor: Apigee components are Java-based. During JVM startup or Garbage Collection (GC) cycles, the process generates rapid bursts of activity.
+* Throttling Mechanics: If the JVM consumes its 50ms slice in a 10ms burst, the kernel halts the process for the remaining 90ms of the window.
+* Architectural Mandate: This is the primary cause of p99 latency spikes despite low average CPU utilization. To mitigate this, set CPU limits at least 2x higher than expected average usage to accommodate Java-specific bursts.
+
+Memory Mechanics: Working Set vs. Heap
+
+Memory is a "hard wall." Unlike CPU, it cannot be throttled; exceeding the limit triggers an immediate SIGKILL (OOMKill).
+
+* The "Kicker": OpenShift monitors the Working Set, which includes the application heap plus the file cache.
+* Failure State: Monitoring only the Java heap is a critical error. If sizing does not account for the file cache used by the underlying Linux OS, the Pod will OOMKill even if the heap appears healthy. Architects must baseline the total Working Set during performance testing.
+
+2. Apigee Hybrid Component Anatomy and Baseline Sizing
+
+Apigee Hybrid performance is dictated by three core components, each requiring specific resource profiles to maintain the data plane.
+
+Component-Specific Minimum Requirements
+
+Component	Role	Minimum Resource Request	Sizing Characteristic
+Cassandra	Stateful Persistence	2 vCPUs / 4Gi RAM	High baseline; vertical scaling required for stateful stability.
+Runtime	Data Plane	1 vCPU / 2Gi RAM	Scales horizontally based on TPS and "Transaction Cost."
+Ingress Gateway	Traffic Entry	0.5 vCPU / 1Gi RAM	Scales with concurrent connections and TLS termination load.
+
+Cassandra Deployment Mandates
+
+As the "stateful heart" of the system, Cassandra requires strict adherence to high-availability (HA) rules:
+
+* Anti-Affinity: You must enforce Pod Anti-Affinity policies. Two Cassandra pods must never reside on the same worker node.
+* Node Count: A minimum of three dedicated worker nodes is required to support a production-grade Cassandra cluster.
+
+Standard Production Footprint
+
+For a stable baseline production environment, architects must plan for an aggregate starting allocation of 10 vCPUs and 20GB of RAM across the namespace. This provides the necessary overhead for the control plane and stateful components before application traffic is introduced.
+
+3. The Economics of Resource Allocation: Stranded Resources and Quotas
+
+Mismatched resource requests lead to "stranded resources"—hardware that is paid for but cannot be utilized.
+
+The "Stranded Resource" Trap
+
+Efficiency is determined by the CPU-to-RAM Ratio. Using the "rocks and water" analogy: if a node is a bucket, CPU represents the "rocks" and RAM represents the "water."
+
+* Optimization Mandate: You must match the Pod request ratio to the Node Instance Type ratio. For example, if utilizing AWS m5.xlarge nodes (4 vCPUs to 16GB RAM), your Pods should maintain a 1:4 ratio. Requesting 100% of a node's CPU while only using 10% of its RAM leaves 90% of the RAM "stranded" and unusable for other workloads.
+
+Namespace Quotas and Rolling Update Mechanics
+
+Namespace Quotas are often set too tight, leading to deployment deadlocks.
+
+* The 20% Headroom Rule: Architects must mandate a minimum of 20% headroom within every Namespace Quota.
+* Deployment Logic: During a rolling update, OpenShift starts new Pods before terminating the old ones.
+* Actionable Example: If your current active usage is 8 vCPUs, the Namespace Quota must be at least 10 vCPUs. If set to 8.5 vCPUs, the rolling update will fail as there is insufficient quota to start the new version of the Pod.
+
+4. 4-Phase Performance Execution Plan
+
+Validation must follow this prescriptive sequence to establish the "Effective Transaction Cost."
+
+1. Phase 1: Baseline Establishment: Execute traffic at a steady 100 Transactions Per Second (TPS).
+  * Formula: (Total CPU Usage / TPS) = Transaction Cost.
+  * Note: If usage is 1.2 cores for 100 TPS, the cost is 12m (12 millicores) per transaction.
+2. Phase 2: Load Stepping and HPA: Incrementally scale traffic (500 to 2000 TPS). Enforce Horizontal Pod Autoscaler (HPA) triggers at a 60% CPU threshold. This ensures new Pods are ready before the current ones reach the "throttling zone," preventing latency spikes during scaling.
+3. Phase 3: Stress Testing (The "Knee of the Curve"): Identify the point of diminishing returns where adding more CPU no longer decreases latency. This "knee" defines the maximum vertical limit of a Pod and the point where horizontal scaling must take over.
+4. Phase 4: 48-Hour Soak Test: This phase is mandatory. Short tests cannot identify the slow-growth memory leaks common in hybrid components. A stable Working Set over 48 hours is the only valid sign of a leak-free environment.
+
+5. Monitoring Framework and Business Value Calculation
+
+Critical Technical Metrics & Alerting Rules
+
+Monitor these specific Prometheus metrics to identify failure states:
+
+* container_cpu_cfs_throttled_seconds_total: Any non-zero upward trend is a signal to increase CPU Limits, not just Requests. Throttling is a configuration failure, not a capacity failure.
+* container_memory_working_set_bytes: If this metric creeps upward during the 48-hour soak test without stabilizing, a memory leak is present.
+
+Translating Technical Data to Business Requirements
+
+Infrastructure requests must be justified using the "Effective Transaction Cost" to turn technical needs into predictable business calculations.
+
+The Stakeholder Formula:  (Target TPS * Transaction Cost in millicores) / 1000 = Required vCPUs
+
+Example: If testing determines an effective cost of 12m per request, and the business requires support for 5,000 TPS: (5,000 * 12m) / 1000 = 60 vCPUs
+
+By providing this data, the platform engineer moves from "guessing" to providing a definitive infrastructure budget required to support business growth.
